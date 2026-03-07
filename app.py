@@ -545,7 +545,7 @@ class WaterTankSimulator:
         }
 
 # ====================
-# 5. VISUALISASI (DIPERBAIKI - HAPUS VOLUME MASUK/KELUAR)
+# 5. VISUALISASI
 # ====================
 
 class PlotlyVisualization:
@@ -730,7 +730,7 @@ class PlotlyVisualization:
             row=2, col=1
         )
         
-        # Plot 4: Tabel ringkasan - HANYA volume awal dan akhir
+        # Plot 4: Tabel ringkasan - 
         table_data = [
             ["Volume Awal", f"{results.get('initial_volume', 0):.2f} m³"],
             ["Volume Akhir", f"{results.get('final_volume', 0):.2f} m³"],
