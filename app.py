@@ -27,8 +27,6 @@ class WaterTankConfig:
     outlet_pipe_length: float = 10.0       # m
     
     # Parameter aliran
-    inlet_velocity: float = 1.5           # m/s
-    outlet_velocity: float = 2.0           # m/s (saat gravitasi)
     pump_pressure: float = 200000.0        # Pa (tekanan pompa)
     
     # Kondisi awal
@@ -38,7 +36,6 @@ class WaterTankConfig:
     # Parameter fisik
     water_density: float = 1000.0          # kg/m³
     gravity: float = 9.81                   # m/s²
-    water_viscosity: float = 0.001          # Pa·s
     atmospheric_pressure: float = 101325.0  # Pa
     
     # Koefisien kerugian
@@ -52,7 +49,7 @@ class WaterTankConfig:
     daily_water_demand: float = field(init=False, default=None)  # m³/hari
     
     # Parameter simulasi
-    simulation_time: float = 21600.0          # detik (6 jam, lebih realistis)
+    simulation_time: float = 21600.0          # detik (6 jam)
     time_step: float = 1.0                   # detik
     
     def __post_init__(self):
@@ -65,14 +62,11 @@ class WaterTankConfig:
         
         # Hitung kebutuhan air harian
         self.daily_water_demand = (self.building_occupants * 
-                                   self.water_consumption_per_person / 1000.0)  # m³/hari
+                                   self.water_consumption_per_person / 1000.0)
         
         # Validasi
         if self.initial_water_height > self.tank_height:
-            st.warning("Peringatan: Ketinggian air awal melebihi tinggi tangki!")
-        
-        if self.daily_water_demand > self.tank_volume * 24:  # Asumsi siklus pengisian per jam
-            st.warning("Peringatan: Kebutuhan air melebihi kapasitas suplai tangki!")
+            st.warning("⚠️ Ketinggian air awal melebihi tinggi tangki!")
     
     def copy(self):
         """Buat salinan konfigurasi"""
@@ -82,7 +76,7 @@ class WaterTankConfig:
         return new_config
     
     def update_parameter(self, parameter_name: str, value: float):
-        """Update satu parameter dan hitung ulang atribut turunan"""
+        """Update satu parameter"""
         if parameter_name in self.__annotations__:
             setattr(self, parameter_name, value)
             self.__post_init__()
@@ -98,56 +92,75 @@ class WaterTankPhysics:
     
     def __init__(self, config: WaterTankConfig):
         self.config = config
+        # Batas kecepatan realistis (SNI 03-6481-2000)
+        self.MAX_VELOCITY = 3.0  # m/s (kecepatan maksimum aman)
+        self.MIN_VELOCITY = 0.6  # m/s (hindari sedimentasi)
     
     def calculate_inlet_flow_rate(self, water_height: float) -> float:
         """
         Hitung laju aliran masuk (m³/s)
-        Dipengaruhi oleh tekanan pompa dan ketinggian air
         """
         # Luas penampang pipa inlet
         inlet_area = np.pi * (self.config.inlet_pipe_diameter/2)**2
         
-        # Tekanan hidrostatik dari ketinggian air
+        # Tekanan hidrostatik
         hydrostatic_pressure = self.config.water_density * self.config.gravity * water_height
         
-        # Tekanan efektif (pompa - hidrostatik - kerugian)
-        effective_pressure = (self.config.pump_pressure - hydrostatic_pressure)
+        # Tekanan efektif (pompa - hidrostatik)
+        effective_pressure = self.config.pump_pressure - hydrostatic_pressure
         
-        if effective_pressure <= 0:
+        # Jika tekanan efektif terlalu kecil, tidak ada aliran
+        if effective_pressure <= 5000:  # Minimum 0.05 bar
             return 0.0
         
-        # Kecepatan aliran (Persamaan Bernoulli dengan kerugian)
-        velocity = np.sqrt(2 * effective_pressure / self.config.water_density)
+        # Kecepatan teoritis (Bernoulli)
+        theoretical_velocity = np.sqrt(2 * effective_pressure / self.config.water_density)
         
-        # Faktor kerugian
-        loss_factor = 1.0 / (1.0 + self.config.inlet_loss_coefficient)
+        # Terapkan batas kecepatan 
+        actual_velocity = min(theoretical_velocity, self.MAX_VELOCITY)
+        
+        # Faktor kerugian total (minor losses + friction)
+        total_loss = (1.0 + self.config.inlet_loss_coefficient + 
+                     self.config.friction_factor * 
+                     self.config.inlet_pipe_length / 
+                     self.config.inlet_pipe_diameter)
+        
+        loss_factor = 1.0 / total_loss
         
         # Laju aliran volumetrik
-        flow_rate = inlet_area * velocity * loss_factor
+        flow_rate = inlet_area * actual_velocity * loss_factor
         
         return max(flow_rate, 0.0)
     
     def calculate_outlet_flow_rate(self, water_height: float) -> float:
         """
-        Hitung laju aliran keluar (m³/s)
-        Dipengaruhi oleh ketinggian air (gravitasi)
+        Hitung laju aliran keluar REALISTIS (m³/s)
+        Menggunakan Hukum Torricelli: v = Cd × √(2gh)
         """
-        if water_height <= 0:
+        if water_height <= 0.005:  # Threshold 5 mm
             return 0.0
         
         # Luas penampang pipa outlet
         outlet_area = np.pi * (self.config.outlet_pipe_diameter/2)**2
         
-        # Kecepatan aliran akibat gravitasi (Torricelli dengan kerugian)
+        # Kecepatan teoritis Torricelli
         theoretical_velocity = np.sqrt(2 * self.config.gravity * water_height)
         
-        # Faktor kerugian (termasuk gesekan dan belokan)
-        loss_factor = 1.0 / np.sqrt(1.0 + self.config.outlet_loss_coefficient + 
-                                    self.config.friction_factor * 
-                                    self.config.outlet_pipe_length / 
-                                    self.config.outlet_pipe_diameter)
+        # Hitung koefisien discharge (Cd)
+        total_loss = (1.0 + self.config.outlet_loss_coefficient + 
+                     self.config.friction_factor * 
+                     self.config.outlet_pipe_length / 
+                     self.config.outlet_pipe_diameter)
         
-        actual_velocity = theoretical_velocity * loss_factor
+        cd = 1.0 / np.sqrt(total_loss)
+        cd = np.clip(cd, 0.4, 0.95)  # Batasi Cd antara 0.4 dan 0.95
+        
+        # Kecepatan aktual
+        actual_velocity = theoretical_velocity * cd
+        
+        # Batasi kecepatan maksimum
+        MAX_GRAVITY_VELOCITY = 5.0  # m/s
+        actual_velocity = min(actual_velocity, MAX_GRAVITY_VELOCITY)
         
         # Laju aliran volumetrik
         flow_rate = outlet_area * actual_velocity
@@ -156,14 +169,35 @@ class WaterTankPhysics:
     
     def calculate_simultaneous_flow(self, water_height: float, 
                                    inlet_active: bool = True,
-                                   outlet_active: bool = True) -> Tuple[float, float]:
+                                   outlet_active: bool = True) -> Tuple[float, float, float]:
         """
         Hitung laju aliran saat pengisian dan pengosongan bersamaan
         """
         inlet_rate = self.calculate_inlet_flow_rate(water_height) if inlet_active else 0.0
         outlet_rate = self.calculate_outlet_flow_rate(water_height) if outlet_active else 0.0
+        net_rate = inlet_rate - outlet_rate
         
-        return inlet_rate, outlet_rate
+        return inlet_rate, outlet_rate, net_rate
+    
+    def find_equilibrium_height(self) -> Optional[float]:
+        """
+        Cari titik keseimbangan (equilibrium) dimana Q_in = Q_out
+        """
+        from scipy.optimize import minimize_scalar
+        
+        def net_flow(h):
+            if h < 0 or h > self.config.tank_height:
+                return float('inf')
+            Q_in = self.calculate_inlet_flow_rate(h)
+            Q_out = self.calculate_outlet_flow_rate(h)
+            return abs(Q_in - Q_out)
+        
+        # Cari di seluruh rentang ketinggian
+        result = minimize_scalar(net_flow, bounds=(0, self.config.tank_height), method='bounded')
+        
+        if result.fun < 1e-6:  # Jika net flow sangat kecil
+            return result.x
+        return None
     
     def calculate_tank_cross_section(self) -> float:
         """Hitung luas penampang tangki"""
@@ -178,24 +212,18 @@ class WaterTankPhysics:
         return volume / self.calculate_tank_cross_section()
     
     def calculate_optimal_tank_size(self) -> Dict:
-        """
-        Hitung ukuran tangki optimal berdasarkan kebutuhan
-        """
+        """Hitung ukuran tangki optimal"""
         cross_section = self.calculate_tank_cross_section()
         
-        # Volume minimum untuk memenuhi kebutuhan 1 hari
-        min_volume = self.config.daily_water_demand * 1.5  # 1.5 hari cadangan
+        # Volume minimum untuk cadangan 1.5 hari
+        min_volume = self.config.daily_water_demand * 1.5
         
-        # Tinggi minimum
-        min_height = min_volume / cross_section
-        
-        # Diameter optimal (asumsi rasio tinggi:diameter = 1.5:1)
+        # Diameter optimal (rasio tinggi:diameter = 1.5:1)
         optimal_diameter = (4 * min_volume / (1.5 * np.pi))**(1/3)
         optimal_height = 1.5 * optimal_diameter
         
         return {
             'min_volume': min_volume,
-            'min_height': min_height,
             'optimal_diameter': optimal_diameter,
             'optimal_height': optimal_height,
             'optimal_volume': np.pi * (optimal_diameter/2)**2 * optimal_height,
@@ -209,7 +237,7 @@ class WaterTankPhysics:
 # ====================
 
 class DifferentialEquations:
-    """Sistem persamaan diferensial untuk simulasi tangki air"""
+    """Sistem persamaan diferensial untuk simulasi"""
     
     def __init__(self, physics_model: WaterTankPhysics):
         self.physics = physics_model
@@ -220,43 +248,34 @@ class DifferentialEquations:
                         outlet_active: bool = True) -> np.ndarray:
         """
         Sistem persamaan diferensial:
-        y = [water_height]
-        
-        Returns:
-        dy/dt = [dh/dt]
+        dh/dt = (Q_in(h) - Q_out(h)) / A_tank
         """
-        h = y[0]
-        
-        # Batasi ketinggian antara 0 dan tinggi tangki
-        h = np.clip(h, 0, self.config.tank_height)
+        h = np.clip(y[0], 0, self.config.tank_height)
         
         # Hitung laju aliran
-        Q_in, Q_out = self.physics.calculate_simultaneous_flow(h, inlet_active, outlet_active)
+        Q_in, Q_out, net_rate = self.physics.calculate_simultaneous_flow(h, inlet_active, outlet_active)
         
         # Luas penampang tangki
         A = self.physics.calculate_tank_cross_section()
         
-        # Perubahan ketinggian (dh/dt = (Q_in - Q_out) / A)
+        # Perubahan ketinggian
         if A > 0:
-            dh_dt = (Q_in - Q_out) / A
+            dh_dt = net_rate / A
         else:
             dh_dt = 0.0
-        
-        # Batasi laju perubahan
-        dh_dt = np.clip(dh_dt, -0.1, 0.1)
         
         return np.array([dh_dt])
     
     def get_initial_conditions(self) -> np.ndarray:
-        """Kondisi awal sistem"""
+        """Kondisi awal"""
         return np.array([self.config.initial_water_height])
 
 # ====================
-# 4. SIMULATOR UTAMA TANGKI AIR
+# 4. SIMULATOR UTAMA 
 # ====================
 
 class WaterTankSimulator:
-    """Simulator utama sistem tangki air"""
+    """Simulator utama"""
     
     def __init__(self, config: WaterTankConfig):
         self.config = config
@@ -269,226 +288,317 @@ class WaterTankSimulator:
         self.volume_history = None
         self.inlet_rate_history = None
         self.outlet_rate_history = None
+        self.net_rate_history = None
         self.results = None
     
     def run_simulation(self, inlet_active: bool = True, 
                       outlet_active: bool = True,
                       skip_metrics: bool = False) -> Dict:
-        """
-        Jalankan simulasi dengan opsi aktivasi inlet/outlet
+        """Jalankan simulasi"""
         
-        Parameters:
-        - skip_metrics: Jika True, tidak menghitung metrik waktu pengisian/pengosongan
-                        untuk menghindari rekursi
-        """
-        # Setup time
         t_span = (0, self.config.simulation_time)
         t_eval = np.arange(0, self.config.simulation_time, self.config.time_step)
-        
-        # Initial conditions
         y0 = self.equations.get_initial_conditions()
         
-        # Solve ODE system
+        # Solve ODE
         solution = solve_ivp(
             fun=lambda t, y: self.equations.system_equations(t, y, inlet_active, outlet_active),
             t_span=t_span,
             y0=y0,
             t_eval=t_eval,
             method='RK45',
-            rtol=1e-6,
-            atol=1e-9
+            rtol=1e-8,
+            atol=1e-10
         )
         
         # Store results
-        self.time_history = solution.t / 60.0  # Convert to minutes
+        self.time_history = solution.t / 60.0  # menit
         self.height_history = solution.y[0]
         
-        # Calculate volume
         A = self.physics.calculate_tank_cross_section()
         self.volume_history = self.height_history * A
         
         # Calculate flow rates
         self.inlet_rate_history = []
         self.outlet_rate_history = []
+        self.net_rate_history = []
         
         for h in self.height_history:
-            Q_in, Q_out = self.physics.calculate_simultaneous_flow(h, inlet_active, outlet_active)
-            self.inlet_rate_history.append(Q_in)   # m³/s
-            self.outlet_rate_history.append(Q_out) # m³/s
+            Q_in, Q_out, Q_net = self.physics.calculate_simultaneous_flow(h, inlet_active, outlet_active)
+            self.inlet_rate_history.append(Q_in)
+            self.outlet_rate_history.append(Q_out)
+            self.net_rate_history.append(Q_net)
         
-        # Calculate metrics (skip jika diminta untuk menghindari rekursi)
+        # Calculate metrics
         if not skip_metrics:
-            self.results = self._calculate_metrics(inlet_active, outlet_active)
+            self.results = self._calculate_comprehensive_metrics(inlet_active, outlet_active)
         else:
             self.results = self._calculate_basic_metrics()
         
         return self.results
     
     def _calculate_basic_metrics(self) -> Dict:
-        """Hitung metrik dasar tanpa menghitung waktu pengisian/pengosongan"""
+        """Metrik dasar - HANYA volume awal dan akhir"""
         if self.time_history is None:
-            raise ValueError("Jalankan simulasi terlebih dahulu")
+            raise ValueError("Jalankan simulasi dulu")
         
-        # Hitung total volume menggunakan metode trapezoid manual
-        dt = self.config.time_step / 60.0  # Konversi ke menit untuk integrasi
+        A = self.physics.calculate_tank_cross_section()
+        initial_volume = A * self.config.initial_water_height
+        final_volume = self.volume_history[-1]
         
-        # Integrasi manual untuk total volume
-        total_inlet = 0
-        total_outlet = 0
-        for i in range(1, len(self.time_history)):
-            dt_actual = (self.time_history[i] - self.time_history[i-1]) * 60  # detik
-            total_inlet += (self.inlet_rate_history[i-1] + self.inlet_rate_history[i]) / 2 * dt_actual
-            total_outlet += (self.outlet_rate_history[i-1] + self.outlet_rate_history[i]) / 2 * dt_actual
-        
-        metrics = {
-            # Ketinggian
-            'max_height': np.max(self.height_history),
-            'min_height': np.min(self.height_history),
-            'final_height': self.height_history[-1],
-            'avg_height': np.mean(self.height_history),
-            
-            # Volume
-            'max_volume': np.max(self.volume_history),
-            'min_volume': np.min(self.volume_history),
-            'final_volume': self.volume_history[-1],
-            'avg_volume': np.mean(self.volume_history),
-            
-            # Laju aliran
-            'max_inlet_rate': np.max(self.inlet_rate_history) if self.inlet_rate_history else 0,
-            'max_outlet_rate': np.max(self.outlet_rate_history) if self.outlet_rate_history else 0,
-            'avg_inlet_rate': np.mean(self.inlet_rate_history) if self.inlet_rate_history else 0,
-            'avg_outlet_rate': np.mean(self.outlet_rate_history) if self.outlet_rate_history else 0,
-            
-            # Total volume yang diproses (menggunakan integrasi manual)
-            'total_inlet_volume': total_inlet,
-            'total_outlet_volume': total_outlet,
-            
-            # Status
-            'tank_full': self.height_history[-1] >= self.config.tank_height - 0.01,
-            'tank_empty': self.height_history[-1] <= 0.01,
-            'fill_percentage': (self.height_history[-1] / self.config.tank_height) * 100,
-            
-            # Placeholder untuk waktu (akan diisi nanti)
+        return {
+            'max_height': float(np.max(self.height_history)),
+            'min_height': float(np.min(self.height_history)),
+            'final_height': float(self.height_history[-1]),
+            'initial_height': float(self.config.initial_water_height),
+            'max_volume': float(np.max(self.volume_history)),
+            'min_volume': float(np.min(self.volume_history)),
+            'initial_volume': float(initial_volume),
+            'final_volume': float(final_volume),
+            'max_inlet_rate': float(np.max(self.inlet_rate_history)) if self.inlet_rate_history else 0.0,
+            'max_outlet_rate': float(np.max(self.outlet_rate_history)) if self.outlet_rate_history else 0.0,
+            'avg_inlet_rate': float(np.mean(self.inlet_rate_history)) if self.inlet_rate_history else 0.0,
+            'avg_outlet_rate': float(np.mean(self.outlet_rate_history)) if self.outlet_rate_history else 0.0,
+            'tank_full': bool(self.height_history[-1] >= self.config.tank_height - 0.01),
+            'tank_empty': bool(self.height_history[-1] <= 0.01),
             'time_to_fill': None,
             'time_to_empty': None
         }
-        
-        return metrics
     
-    def _calculate_metrics(self, inlet_active: bool, outlet_active: bool) -> Dict:
-        """Hitung metrik kinerja tangki"""
-        if self.time_history is None:
-            raise ValueError("Jalankan simulasi terlebih dahulu")
-        
-        # Dapatkan metrik dasar
+    def _calculate_comprehensive_metrics(self, inlet_active: bool, outlet_active: bool) -> Dict:
+        """Metrik komprehensif"""
         metrics = self._calculate_basic_metrics()
         
-        # Hitung waktu pengisian dan pengosongan secara terpisah (tanpa rekursi)
+        # Cari waktu mencapai penuh/kosong
         if inlet_active and not outlet_active:
-            # Jika ini adalah simulasi pengisian saja, hitung waktu ke penuh
             for i, h in enumerate(self.height_history):
                 if h >= self.config.tank_height:
-                    metrics['time_to_fill'] = self.time_history[i]
+                    metrics['time_to_fill'] = float(self.time_history[i])
                     break
         
         if not inlet_active and outlet_active:
-            # Jika ini adalah simulasi pengosongan saja, hitung waktu ke kosong
             for i, h in enumerate(self.height_history):
                 if h <= 0.01:
-                    metrics['time_to_empty'] = self.time_history[i]
+                    metrics['time_to_empty'] = float(self.time_history[i])
                     break
+        
+        # Analisis untuk skenario bersamaan
+        if inlet_active and outlet_active:
+            # Cari titik keseimbangan
+            metrics['equilibrium_height'] = self.physics.find_equilibrium_height()
+            
+            # Analisis tren
+            if len(self.height_history) > 1:
+                dh = self.height_history[-1] - self.height_history[0]
+                if dh > 0.01:
+                    metrics['trend'] = 'Naik (pengisian dominan)'
+                elif dh < -0.01:
+                    metrics['trend'] = 'Turun (pengosongan dominan)'
+                else:
+                    metrics['trend'] = 'Stabil (mendekati equilibrium)'
         
         return metrics
     
-    def calculate_fill_time(self) -> Optional[float]:
-        """Hitung waktu yang dibutuhkan untuk mengisi dari kosong ke penuh (tanpa rekursi)"""
-        # Buat konfigurasi baru dengan ketinggian awal 0
+    def calculate_fill_time_detailed(self) -> Dict:
+        """Hitung waktu pengisian dengan analisis detail"""
         fill_config = self.config.copy()
         fill_config.initial_water_height = 0.0
         
-        # Buat simulator baru
         fill_sim = WaterTankSimulator(fill_config)
-        
-        # Jalankan simulasi dengan skip_metrics=True untuk menghindari rekursi
         fill_sim.run_simulation(inlet_active=True, outlet_active=False, skip_metrics=True)
         
-        # Cari waktu saat ketinggian mencapai tinggi tangki
+        # Waktu pengisian
+        fill_time = fill_sim.time_history[-1]
         for i, h in enumerate(fill_sim.height_history):
             if h >= self.config.tank_height:
-                return fill_sim.time_history[i]
+                fill_time = fill_sim.time_history[i]
+                break
         
-        return None
+        # Profil laju aliran
+        heights = np.linspace(0, self.config.tank_height, 20)
+        flow_rates = []
+        pressures = []
+        
+        for h in heights:
+            Q = self.physics.calculate_inlet_flow_rate(h)
+            flow_rates.append(float(Q * 3600))  # m³/jam
+            P_hydro = self.config.water_density * self.config.gravity * h / 1000  # kPa
+            pressures.append(float(P_hydro))
+        
+        return {
+            'fill_time_minutes': float(fill_time),
+            'fill_time_hours': float(fill_time / 60),
+            'reached_full': bool(fill_time < fill_sim.time_history[-1]),
+            'profile': {
+                'heights': [float(h) for h in heights],
+                'flow_rates': flow_rates,
+                'hydrostatic_pressures': pressures
+            }
+        }
     
-    def calculate_empty_time(self) -> Optional[float]:
-        """Hitung waktu yang dibutuhkan untuk mengosongkan dari penuh ke kosong (tanpa rekursi)"""
-        # Buat konfigurasi baru dengan ketinggian awal penuh
+    def calculate_empty_time_detailed(self) -> Dict:
+        """Hitung waktu pengosongan dengan analisis detail"""
         empty_config = self.config.copy()
         empty_config.initial_water_height = self.config.tank_height
         
-        # Buat simulator baru
         empty_sim = WaterTankSimulator(empty_config)
-        
-        # Jalankan simulasi dengan skip_metrics=True untuk menghindari rekursi
         empty_sim.run_simulation(inlet_active=False, outlet_active=True, skip_metrics=True)
         
-        # Cari waktu saat ketinggian mencapai 0
+        # Waktu pengosongan
+        empty_time = empty_sim.time_history[-1]
         for i, h in enumerate(empty_sim.height_history):
             if h <= 0.01:
-                return empty_sim.time_history[i]
+                empty_time = empty_sim.time_history[i]
+                break
         
-        return None
+        # Waktu paruh
+        half_height = self.config.tank_height / 2
+        half_time = None
+        for i, h in enumerate(empty_sim.height_history):
+            if h <= half_height:
+                half_time = empty_sim.time_history[i]
+                break
+        
+        # Analisis Torricelli
+        heights = np.linspace(0.1, self.config.tank_height, 20)
+        theoretical_velocities = []
+        actual_velocities = []
+        flow_rates = []
+        
+        outlet_area = np.pi * (self.config.outlet_pipe_diameter/2)**2
+        
+        # Hitung koefisien discharge
+        total_loss = (1.0 + self.config.outlet_loss_coefficient + 
+                     self.config.friction_factor * 
+                     self.config.outlet_pipe_length / 
+                     self.config.outlet_pipe_diameter)
+        cd = 1.0 / np.sqrt(total_loss)
+        cd = np.clip(cd, 0.4, 0.95)
+        
+        for h in heights:
+            v_theor = float(np.sqrt(2 * self.config.gravity * h))
+            v_actual = float(v_theor * cd)
+            Q = float(outlet_area * v_actual * 3600)  # m³/jam
+            
+            theoretical_velocities.append(v_theor)
+            actual_velocities.append(v_actual)
+            flow_rates.append(Q)
+        
+        # Waktu teoritis
+        A_tank = self.physics.calculate_tank_cross_section()
+        theoretical_time = (2 * A_tank * np.sqrt(self.config.tank_height)) / (cd * outlet_area * np.sqrt(2 * self.config.gravity))
+        
+        return {
+            'empty_time_minutes': float(empty_time),
+            'empty_time_hours': float(empty_time / 60),
+            'half_time_minutes': float(half_time) if half_time else None,
+            'reached_empty': bool(empty_time < empty_sim.time_history[-1]),
+            'cd': float(cd),
+            'theoretical_time_minutes': float(theoretical_time / 60),
+            'profile': {
+                'heights': [float(h) for h in heights],
+                'theoretical_velocities': theoretical_velocities,
+                'actual_velocities': actual_velocities,
+                'flow_rates': flow_rates
+            }
+        }
+    
+    def analyze_simultaneous_scenario(self) -> Dict:
+        """Analisis detail untuk skenario bersamaan"""
+        
+        # Cari titik equilibrium
+        equilibrium_height = self.physics.find_equilibrium_height()
+        
+        # Analisis net flow
+        net_rates = np.array(self.net_rate_history)
+        
+        # Klasifikasi perilaku
+        if equilibrium_height:
+            if self.height_history[-1] > equilibrium_height + 0.1:
+                behavior = "Menuju equilibrium dari atas"
+            elif self.height_history[-1] < equilibrium_height - 0.1:
+                behavior = "Menuju equilibrium dari bawah"
+            else:
+                behavior = "Mendekati equilibrium"
+        else:
+            if np.mean(net_rates) > 0:
+                behavior = "Pengisian dominan"
+            else:
+                behavior = "Pengosongan dominan"
+        
+        # Hitung waktu mencapai equilibrium
+        time_to_equilibrium = None
+        if equilibrium_height:
+            for i, h in enumerate(self.height_history):
+                if abs(h - equilibrium_height) < 0.05:
+                    time_to_equilibrium = self.time_history[i]
+                    break
+        
+        return {
+            'equilibrium_height': float(equilibrium_height) if equilibrium_height else None,
+            'equilibrium_exists': equilibrium_height is not None,
+            'behavior': behavior,
+            'time_to_equilibrium_minutes': float(time_to_equilibrium) if time_to_equilibrium else None,
+            'avg_net_rate': float(np.mean(net_rates) * 3600),
+            'max_net_rate': float(np.max(np.abs(net_rates)) * 3600),
+            'final_trend': 'Naik' if net_rates[-1] > 0 else 'Turun' if net_rates[-1] < 0 else 'Stabil'
+        }
 
 # ====================
-# 5. VISUALISASI dengan PLOTLY
+# 5. VISUALISASI (DIPERBAIKI - HAPUS VOLUME MASUK/KELUAR)
 # ====================
 
 class PlotlyVisualization:
-    """Kelas untuk visualisasi hasil simulasi dengan Plotly"""
+    """Visualisasi hasil simulasi"""
     
     @staticmethod
     def plot_water_height(simulator: WaterTankSimulator, title: str = "Profil Ketinggian Air"):
-        """Plot profil ketinggian air"""
+        """Plot profil ketinggian"""
         fig = go.Figure()
         
         time = simulator.time_history
         height = simulator.height_history
         config = simulator.config
         
-        # Tambah garis ketinggian
+        # Garis utama
         fig.add_trace(go.Scatter(
-            x=time, 
-            y=height,
+            x=time, y=height,
             mode='lines',
             name='Ketinggian Air',
-            line=dict(color='blue', width=3),
-            hovertemplate='Waktu: %{x:.1f} menit<br>Ketinggian: %{y:.2f} m<extra></extra>'
+            line=dict(color='#1f77b4', width=3),
+            fill='tozeroy',
+            fillcolor='rgba(31, 119, 180, 0.1)',
+            hovertemplate='<b>Waktu</b>: %{x:.1f} menit<br><b>Ketinggian</b>: %{y:.2f} m<br><b>Volume</b>: %{customdata:.2f} m³<extra></extra>',
+            customdata=simulator.volume_history
         ))
         
-        # Tambah garis referensi
-        fig.add_hline(y=config.tank_height, line_dash="dash", 
-                     line_color="red", opacity=0.7,
-                     annotation_text=f"Tinggi Maksimum ({config.tank_height:.1f} m)")
+        # Titik awal
+        fig.add_trace(go.Scatter(
+            x=[time[0]], y=[height[0]],
+            mode='markers',
+            name=f'Awal: {height[0]:.2f} m',
+            marker=dict(color='blue', size=10, symbol='circle')
+        ))
         
-        fig.add_hline(y=0, line_dash="dash", 
-                     line_color="gray", opacity=0.5,
-                     annotation_text="Dasar Tangki")
+        # Titik akhir
+        fig.add_trace(go.Scatter(
+            x=[time[-1]], y=[height[-1]],
+            mode='markers',
+            name=f'Akhir: {height[-1]:.2f} m',
+            marker=dict(color='green', size=10, symbol='circle')
+        ))
         
-        # Tambah zona aman
-        safe_level = config.tank_height * 0.2
-        fig.add_hrect(y0=0, y1=safe_level,
-                     fillcolor="yellow", opacity=0.1, line_width=0,
-                     annotation_text="Zona Kritis")
+        # Garis referensi
+        fig.add_hline(y=config.tank_height, line_dash="dash", line_color="red",
+                     annotation_text=f"Maks: {config.tank_height:.1f} m")
+        fig.add_hline(y=0, line_dash="dash", line_color="gray",
+                     annotation_text="Dasar")
         
-        # Update layout
         fig.update_layout(
-            title=dict(
-                text=title,
-                font=dict(size=20, family="Arial, sans-serif", color="darkblue")
-            ),
+            title=title,
             xaxis_title="Waktu (menit)",
             yaxis_title="Ketinggian Air (m)",
             hovermode="x unified",
-            showlegend=True,
             height=500,
             template="plotly_white"
         )
@@ -497,330 +607,306 @@ class PlotlyVisualization:
     
     @staticmethod
     def plot_flow_rates(simulator: WaterTankSimulator):
-        """Plot laju aliran inlet dan outlet"""
-        fig = go.Figure()
+        """Plot laju aliran"""
+        fig = make_subplots(
+            rows=1, cols=2,
+            subplot_titles=('Laju Aliran vs Waktu', 'Laju Aliran Rata-rata'),
+            specs=[[{"secondary_y": False}, {"type": "bar"}]]
+        )
         
         time = simulator.time_history
         
-        # Inlet flow rate
-        fig.add_trace(go.Scatter(
-            x=time, 
-            y=simulator.inlet_rate_history,
-            mode='lines',
-            name='Laju Aliran Masuk',
-            line=dict(color='green', width=2),
-            hovertemplate='Waktu: %{x:.1f} menit<br>Q_in: %{y:.4f} m³/s'
-        ))
-        
-        # Outlet flow rate
-        fig.add_trace(go.Scatter(
-            x=time, 
-            y=simulator.outlet_rate_history,
-            mode='lines',
-            name='Laju Aliran Keluar',
-            line=dict(color='red', width=2),
-            hovertemplate='Waktu: %{x:.1f} menit<br>Q_in: %{y:.4f} m³/s'
-        ))
-        
-        # Update layout
-        fig.update_layout(
-            title="Profil Laju Aliran",
-            xaxis_title="Waktu (menit)",
-            yaxis_title="Laju Aliran (m³/s)",
-            hovermode="x unified",
-            showlegend=True,
-            height=400,
-            template="plotly_white"
+        # Plot 1: Laju aliran vs waktu
+        fig.add_trace(
+            go.Scatter(x=time, y=simulator.inlet_rate_history,
+                      mode='lines', name='Q_in (masuk)',
+                      line=dict(color='green', width=2)),
+            row=1, col=1
         )
+        fig.add_trace(
+            go.Scatter(x=time, y=simulator.outlet_rate_history,
+                      mode='lines', name='Q_out (keluar)',
+                      line=dict(color='red', width=2)),
+            row=1, col=1
+        )
+        
+        # Plot 2: Bar chart rata-rata
+        avg_in = float(np.mean(simulator.inlet_rate_history)) if simulator.inlet_rate_history else 0
+        avg_out = float(np.mean(simulator.outlet_rate_history)) if simulator.outlet_rate_history else 0
+        
+        fig.add_trace(
+            go.Bar(x=['Masuk', 'Keluar'], y=[avg_in, avg_out],
+                  marker_color=['green', 'red'],
+                  text=[f'{avg_in:.3f} m³/s', f'{avg_out:.3f} m³/s'],
+                  textposition='auto'),
+            row=1, col=2
+        )
+        
+        fig.update_layout(height=400, showlegend=True, template="plotly_white")
+        fig.update_xaxes(title_text="Waktu (menit)", row=1, col=1)
+        fig.update_yaxes(title_text="Laju Aliran (m³/s)", row=1, col=1)
+        fig.update_yaxes(title_text="Laju Aliran (m³/s)", row=1, col=2)
+        
+        return fig
+    
+    @staticmethod
+    def plot_simultaneous_analysis(simulator: WaterTankSimulator, analysis: Dict):
+        """Plot analisis untuk skenario bersamaan"""
+        fig = make_subplots(
+            rows=1, cols=2,
+            subplot_titles=('Profil Ketinggian dengan Equilibrium', 'Net Flow vs Waktu')
+        )
+        
+        time = simulator.time_history
+        height = simulator.height_history
+        config = simulator.config
+        
+        # Plot 1: Height with equilibrium
+        fig.add_trace(
+            go.Scatter(x=time, y=height, mode='lines',
+                      name='Ketinggian', line=dict(color='blue', width=2)),
+            row=1, col=1
+        )
+        
+        if analysis['equilibrium_height']:
+            fig.add_hline(y=analysis['equilibrium_height'], line_dash="dot",
+                         line_color="green", row=1, col=1,
+                         annotation_text=f"Equilibrium: {analysis['equilibrium_height']:.2f} m")
+        
+        # Plot 2: Net flow
+        fig.add_trace(
+            go.Scatter(x=time, y=simulator.net_rate_history,
+                      mode='lines', name='Net Flow',
+                      line=dict(color='purple', width=2)),
+            row=1, col=2
+        )
+        
+        fig.update_layout(height=400, showlegend=True, template="plotly_white")
+        fig.update_xaxes(title_text="Waktu (menit)", row=1, col=1)
+        fig.update_xaxes(title_text="Waktu (menit)", row=1, col=2)
+        fig.update_yaxes(title_text="Ketinggian (m)", row=1, col=1)
+        fig.update_yaxes(title_text="Net Flow (m³/s)", row=1, col=2)
         
         return fig
     
     @staticmethod
     def plot_tank_status(simulator: WaterTankSimulator):
-        """Plot status tangki dalam subplot"""
+        """Plot dashboard status tangki - HAPUS volume masuk/keluar"""
         fig = make_subplots(
             rows=2, cols=2,
-            subplot_titles=('Ketinggian Air vs Waktu', 
-                          'Volume Air dalam Tangki',
-                          'Akumulasi Volume Air', 
-                          'Distribusi Laju Aliran'),
-            vertical_spacing=0.15,
-            horizontal_spacing=0.1
+            subplot_titles=('Profil Ketinggian', 'Volume Air', 'Distribusi Aliran', 'Ringkasan Metrik'),
+            specs=[
+                [{"type": "scatter"}, {"type": "scatter"}],
+                [{"type": "bar"}, {"type": "table"}]
+            ]
         )
         
         time = simulator.time_history
-        config = simulator.config
-        A = simulator.physics.calculate_tank_cross_section()
+        results = simulator.results or {}
         
-        # Plot 1: Water height
+        # Plot 1: Ketinggian
         fig.add_trace(
-            go.Scatter(
-                x=time, 
-                y=simulator.height_history,
-                mode='lines',
-                name='Ketinggian',
-                line=dict(color='blue', width=2.5),
-                fill='tozeroy',
-                fillcolor='rgba(0,100,255,0.2)'
-            ),
+            go.Scatter(x=time, y=simulator.height_history,
+                      mode='lines', name='Ketinggian',
+                      line=dict(color='blue', width=2)),
             row=1, col=1
         )
         
-        # Plot 2: Water volume
+        # Plot 2: Volume
         fig.add_trace(
-            go.Scatter(
-                x=time, 
-                y=simulator.volume_history,
-                mode='lines',
-                name='Volume',
-                line=dict(color='purple', width=2.5),
-                fill='tozeroy',
-                fillcolor='rgba(128,0,128,0.2)'
-            ),
+            go.Scatter(x=time, y=simulator.volume_history,
+                      mode='lines', name='Volume',
+                      line=dict(color='purple', width=2)),
             row=1, col=2
         )
         
-        # Plot 3: Cumulative volume - menggunakan metode kumulatif manual
-        dt = simulator.config.time_step / 60.0  # menit
-        
-        # Hitung volume kumulatif menggunakan integrasi trapezoid manual
-        cum_in = [0]
-        cum_out = [0]
-        
-        for i in range(1, len(time)):
-            dt_actual = (time[i] - time[i-1]) * 60  # detik
-            inlet_increment = (simulator.inlet_rate_history[i-1] + simulator.inlet_rate_history[i]) / 2 * dt_actual / 1000
-            outlet_increment = (simulator.outlet_rate_history[i-1] + simulator.outlet_rate_history[i]) / 2 * dt_actual / 1000
-            
-            cum_in.append(cum_in[-1] + inlet_increment)
-            cum_out.append(cum_out[-1] + outlet_increment)
+        # Plot 3: Distribusi aliran rata-rata
+        avg_in = float(np.mean(simulator.inlet_rate_history)) if simulator.inlet_rate_history else 0
+        avg_out = float(np.mean(simulator.outlet_rate_history)) if simulator.outlet_rate_history else 0
         
         fig.add_trace(
-            go.Scatter(
-                x=time, 
-                y=cum_in,
-                mode='lines',
-                name='Volume Masuk Kumulatif',
-                line=dict(color='green', width=2)
-            ),
+            go.Bar(x=['Masuk', 'Keluar'], y=[avg_in, avg_out],
+                  marker_color=['green', 'red']),
             row=2, col=1
         )
         
-        fig.add_trace(
-            go.Scatter(
-                x=time, 
-                y=cum_out,
-                mode='lines',
-                name='Volume Keluar Kumulatif',
-                line=dict(color='red', width=2)
-            ),
-            row=2, col=1
-        )
-        
-        # Plot 4: Flow rate distribution (bar chart)
-        avg_in = np.mean(simulator.inlet_rate_history) if simulator.inlet_rate_history else 0
-        avg_out = np.mean(simulator.outlet_rate_history) if simulator.outlet_rate_history else 0
+        # Plot 4: Tabel ringkasan - HANYA volume awal dan akhir
+        table_data = [
+            ["Volume Awal", f"{results.get('initial_volume', 0):.2f} m³"],
+            ["Volume Akhir", f"{results.get('final_volume', 0):.2f} m³"],
+            ["Ketinggian Awal", f"{results.get('initial_height', 0):.2f} m"],
+            ["Ketinggian Akhir", f"{results.get('final_height', 0):.2f} m"],
+            ["Q_in Rata-rata", f"{results.get('avg_inlet_rate', 0):.3f} m³/s"],
+            ["Q_out Rata-rata", f"{results.get('avg_outlet_rate', 0):.3f} m³/s"],
+            ["Status", "✅ Penuh" if results.get('tank_full') else ("⚠️ Kosong" if results.get('tank_empty') else "🔄 Proses")]
+        ]
         
         fig.add_trace(
-            go.Bar(
-                x=['Aliran Masuk', 'Aliran Keluar'],
-                y=[avg_in, avg_out],
-                marker=dict(color=['green', 'red']),
-                text=[f'{avg_in:.2f} L/s', f'{avg_out:.2f} L/s'],
-                textposition='auto',
+            go.Table(
+                header=dict(values=['Metrik', 'Nilai'], 
+                          fill_color='lightblue',
+                          font=dict(size=12)),
+                cells=dict(values=list(zip(*table_data)), 
+                          fill_color='white',
+                          font=dict(size=11))
             ),
             row=2, col=2
         )
         
-        # Update layout
-        fig.update_layout(
-            height=800,
-            showlegend=True,
-            template="plotly_white"
-        )
-        
-        # Update axis labels
+        fig.update_layout(height=600, showlegend=True, template="plotly_white")
         fig.update_xaxes(title_text="Waktu (menit)", row=1, col=1)
         fig.update_xaxes(title_text="Waktu (menit)", row=1, col=2)
-        fig.update_xaxes(title_text="Waktu (menit)", row=2, col=1)
         fig.update_yaxes(title_text="Ketinggian (m)", row=1, col=1)
         fig.update_yaxes(title_text="Volume (m³)", row=1, col=2)
-        fig.update_yaxes(title_text="Volume Kumulatif (m³)", row=2, col=1)
-        fig.update_yaxes(title_text="Laju Aliran (L/s)", row=2, col=2)
-        
-        return fig
-    
-    @staticmethod
-    def plot_comparison_chart(simulators: List[WaterTankSimulator], 
-                             labels: List[str],
-                             scenario_type: str):
-        """Plot perbandingan beberapa simulasi"""
-        fig = make_subplots(
-            rows=2, cols=2,
-            subplot_titles=(f'Perbandingan Profil Ketinggian - {scenario_type}', 
-                          'Perbandingan Volume Air',
-                          'Perbandingan Laju Aliran Masuk', 
-                          'Perbandingan Metrik Kinerja'),
-            vertical_spacing=0.15,
-            horizontal_spacing=0.1
-        )
-        
-        colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd']
-        
-        # Plot 1: Height comparison
-        for i, sim in enumerate(simulators):
-            if sim.time_history is not None:
-                fig.add_trace(
-                    go.Scatter(
-                        x=sim.time_history,
-                        y=sim.height_history,
-                        mode='lines',
-                        name=labels[i],
-                        line=dict(color=colors[i % len(colors)], width=2)
-                    ),
-                    row=1, col=1
-                )
-        
-        # Plot 2: Volume comparison
-        for i, sim in enumerate(simulators):
-            if sim.time_history is not None:
-                fig.add_trace(
-                    go.Scatter(
-                        x=sim.time_history,
-                        y=sim.volume_history,
-                        mode='lines',
-                        name=labels[i],
-                        line=dict(color=colors[i % len(colors)], width=2),
-                        showlegend=False
-                    ),
-                    row=1, col=2
-                )
-        
-        # Plot 3: Inlet rate comparison
-        for i, sim in enumerate(simulators):
-            if sim.time_history is not None:
-                fig.add_trace(
-                    go.Scatter(
-                        x=sim.time_history,
-                        y=sim.inlet_rate_history,
-                        mode='lines',
-                        name=labels[i],
-                        line=dict(color=colors[i % len(colors)], width=2),
-                        showlegend=False
-                    ),
-                    row=2, col=1
-                )
-        
-        # Plot 4: Metrics comparison
-        metrics = ['max_height', 'min_height', 'avg_height', 'fill_percentage']
-        metric_labels = ['Maks (m)', 'Min (m)', 'Rata-rata (m)', 'Terisi (%)']
-        
-        for i, sim in enumerate(simulators):
-            if sim.results is not None:
-                values = [sim.results.get(metric, 0) for metric in metrics]
-                
-                fig.add_trace(
-                    go.Bar(
-                        name=labels[i],
-                        x=metric_labels,
-                        y=values,
-                        marker_color=colors[i % len(colors)],
-                        opacity=0.7,
-                        showlegend=False
-                    ),
-                    row=2, col=2
-                )
-        
-        # Update layout
-        fig.update_layout(
-            height=800,
-            showlegend=True,
-            barmode='group',
-            hovermode="closest",
-            template="plotly_white"
-        )
-        
-        # Update axis labels
-        fig.update_xaxes(title_text="Waktu (menit)", row=1, col=1)
-        fig.update_xaxes(title_text="Waktu (menit)", row=1, col=2)
-        fig.update_xaxes(title_text="Waktu (menit)", row=2, col=1)
-        fig.update_yaxes(title_text="Ketinggian (m)", row=1, col=1)
-        fig.update_yaxes(title_text="Volume (m³)", row=1, col=2)
-        fig.update_yaxes(title_text="Laju Aliran (L/s)", row=2, col=1)
-        fig.update_yaxes(title_text="Nilai", row=2, col=2)
+        fig.update_yaxes(title_text="Laju Aliran (m³/s)", row=2, col=1)
         
         return fig
 
 # ====================
-# 6. ANALISIS SENSITIVITAS
+# 6. FUNGSI TAMPILAN (DIPERBAIKI)
 # ====================
 
-class SensitivityAnalysis:
-    """Analisis sensitivitas parameter"""
+def display_fill_time_results(fill_results):
+    """Tampilkan hasil pengisian"""
+    if fill_results['reached_full']:
+        st.success(f"✅ Tangki PENUH dalam **{fill_results['fill_time_minutes']:.1f} menit** ({fill_results['fill_time_hours']:.2f} jam)")
+    else:
+        st.warning(f"⚠️ Tangki BELUM PENUH setelah {fill_results['fill_time_minutes']:.1f} menit")
     
-    @staticmethod
-    def analyze_parameter_sensitivity(base_config: WaterTankConfig,
-                                     parameter_name: str,
-                                     values: List[float],
-                                     inlet_active: bool = True,
-                                     outlet_active: bool = True) -> Dict:
-        """
-        Analisis sensitivitas untuk satu parameter
-        """
-        results = []
-        
-        for value in values:
-            # Create new config with modified parameter
-            config = base_config.copy()
-            config.update_parameter(parameter_name, value)
-            
-            # Run simulation with skip_metrics=True to avoid recursion
-            simulator = WaterTankSimulator(config)
-            simulator.run_simulation(inlet_active, outlet_active, skip_metrics=True)
-            
-            results.append({
-                'value': value,
-                'simulator': simulator,
-                'metrics': simulator.results
-            })
-        
-        return {
-            'parameter': parameter_name,
-            'results': results
-        }
+    # Grafik profil
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=fill_results['profile']['heights'],
+        y=fill_results['profile']['flow_rates'],
+        mode='lines+markers',
+        name='Laju Aliran',
+        line=dict(color='blue', width=2)
+    ))
+    fig.add_trace(go.Scatter(
+        x=fill_results['profile']['heights'],
+        y=fill_results['profile']['hydrostatic_pressures'],
+        mode='lines',
+        name='Tekanan Hidrostatik',
+        line=dict(color='red', width=2, dash='dash'),
+        yaxis='y2'
+    ))
+    
+    fig.update_layout(
+        title="Profil Pengisian",
+        xaxis_title="Ketinggian Air (m)",
+        yaxis_title="Laju Aliran (m³/jam)",
+        yaxis2=dict(title="Tekanan (kPa)", overlaying='y', side='right'),
+        height=400
+    )
+    st.plotly_chart(fig, use_container_width=True)
 
-# ====================
-# 7. APLIKASI STREAMLIT
-# ====================
+def display_empty_time_results(empty_results):
+    """Tampilkan hasil pengosongan"""
+    if empty_results['reached_empty']:
+        st.success(f"✅ Tangki KOSONG dalam **{empty_results['empty_time_minutes']:.1f} menit** ({empty_results['empty_time_hours']:.2f} jam)")
+    else:
+        st.warning(f"⚠️ Tangki BELUM KOSONG setelah {empty_results['empty_time_minutes']:.1f} menit")
+    
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        st.metric("Waktu Paruh", f"{empty_results['half_time_minutes']:.1f} menit" if empty_results['half_time_minutes'] else "N/A")
+    with col2:
+        st.metric("Koefisien Discharge (Cd)", f"{empty_results['cd']:.3f}")
+    with col3:
+        st.metric("Waktu Teoritis", f"{empty_results['theoretical_time_minutes']:.1f} menit")
+    
+    # Grafik profil
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    
+    fig.add_trace(
+        go.Scatter(
+            x=empty_results['profile']['heights'],
+            y=empty_results['profile']['flow_rates'],
+            mode='lines+markers',
+            name='Laju Aliran',
+            line=dict(color='red', width=2)
+        ),
+        secondary_y=False
+    )
+    
+    fig.add_trace(
+        go.Scatter(
+            x=empty_results['profile']['heights'],
+            y=empty_results['profile']['actual_velocities'],
+            mode='lines',
+            name='Kecepatan Aktual',
+            line=dict(color='orange', width=2)
+        ),
+        secondary_y=True
+    )
+    
+    fig.add_trace(
+        go.Scatter(
+            x=empty_results['profile']['heights'],
+            y=empty_results['profile']['theoretical_velocities'],
+            mode='lines',
+            name='Kecepatan Teoritis',
+            line=dict(color='gray', width=2, dash='dash')
+        ),
+        secondary_y=True
+    )
+    
+    fig.update_layout(
+        title="Profil Pengosongan (Hukum Torricelli)",
+        xaxis_title="Ketinggian Air (m)",
+        height=400
+    )
+    fig.update_yaxes(title_text="Laju Aliran (m³/jam)", secondary_y=False)
+    fig.update_yaxes(title_text="Kecepatan (m/s)", secondary_y=True)
+    
+    st.plotly_chart(fig, use_container_width=True)
+
+def display_simultaneous_results(simulator, analysis):
+    """Tampilkan analisis skenario bersamaan"""
+    st.subheader("📊 Analisis Sistem Bersamaan")
+    
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        if analysis['equilibrium_height']:
+            st.metric("Titik Equilibrium", f"{analysis['equilibrium_height']:.2f} m")
+        else:
+            st.metric("Titik Equilibrium", "Tidak ada")
+    
+    with col2:
+        st.metric("Rata-rata Net Flow", f"{analysis['avg_net_rate']:.2f} m³/jam")
+    
+    with col3:
+        st.metric("Perilaku", analysis['behavior'])
+    
+    if analysis['time_to_equilibrium_minutes']:
+        st.success(f"✅ Mencapai equilibrium dalam {analysis['time_to_equilibrium_minutes']:.1f} menit")
 
 def create_sidebar():
     """Buat sidebar untuk input parameter"""
     st.sidebar.title("⚙️ Parameter Tangki Air")
     
-    st.sidebar.subheader("Dimensi Tangki")
+    st.sidebar.subheader("📏 Dimensi Tangki")
     tank_diameter = st.sidebar.slider("Diameter Tangki (m)", 0.5, 5.0, 2.0, 0.1)
     tank_height = st.sidebar.slider("Tinggi Tangki (m)", 1.0, 10.0, 3.0, 0.1)
     initial_height = st.sidebar.slider("Ketinggian Air Awal (m)", 0.0, tank_height, 0.5, 0.1)
     
-    st.sidebar.subheader("Parameter Pipa")
+    st.sidebar.subheader("🔧 Parameter Pipa")
     inlet_diameter = st.sidebar.slider("Diameter Pipa Inlet (cm)", 2.0, 30.0, 10.0, 1.0) / 100
     outlet_diameter = st.sidebar.slider("Diameter Pipa Outlet (cm)", 2.0, 30.0, 15.0, 1.0) / 100
     pump_pressure = st.sidebar.slider("Tekanan Pompa (bar)", 0.5, 5.0, 2.0, 0.1) * 100000
     
-    st.sidebar.subheader("Kebutuhan Air Asrama")
+    st.sidebar.subheader("👥 Kebutuhan Air")
     occupants = st.sidebar.number_input("Jumlah Penghuni", 10, 500, 100, 10)
     consumption = st.sidebar.slider("Konsumsi per Orang (L/hari)", 50, 300, 150, 10)
     
-    st.sidebar.subheader("Parameter Simulasi")
-    sim_time = st.sidebar.slider("Waktu Simulasi (jam)", 1, 12, 6, 1) * 3600
+    st.sidebar.subheader("⏱️ Parameter Simulasi")
+    sim_time = st.sidebar.slider("Waktu Simulasi (jam)", 1, 24, 6, 1) * 3600
     
-    # Advanced parameters
-    with st.sidebar.expander("Parameter Lanjutan"):
+    with st.sidebar.expander("⚡ Parameter Lanjutan"):
         inlet_loss = st.slider("Koef. Kerugian Inlet", 0.1, 2.0, 0.5, 0.1)
         outlet_loss = st.slider("Koef. Kerugian Outlet", 0.1, 2.0, 0.8, 0.1)
-        friction = st.slider("Faktor Gesekan", 0.01, 0.05, 0.02, 0.01)
+        friction = st.slider("Faktor Gesekan Pipa", 0.01, 0.05, 0.02, 0.01)
     
-    # Buat konfigurasi
     config = WaterTankConfig(
         tank_diameter=tank_diameter,
         tank_height=tank_height,
@@ -838,366 +924,126 @@ def create_sidebar():
     
     return config
 
-def display_results(simulator, results, scenario_name=""):
-    """Tampilkan hasil simulasi"""
+def display_results(simulator, results, scenario_desc):
+    """Tampilkan ringkasan hasil - HANYA volume awal dan akhir"""
+    st.subheader(f"📊 Ringkasan Hasil - {scenario_desc}")
+    
     col1, col2, col3, col4 = st.columns(4)
     
     with col1:
+        st.metric("Ketinggian Awal", f"{results['initial_height']:.2f} m")
+        st.metric("Volume Awal", f"{results['initial_volume']:.2f} m³")
+    
+    with col2:
         st.metric("Ketinggian Akhir", f"{results['final_height']:.2f} m")
         st.metric("Volume Akhir", f"{results['final_volume']:.2f} m³")
     
-    with col2:
-        # Tampilkan waktu pengisian jika tersedia
-        if results.get('time_to_fill') is not None:
-            st.metric("Waktu Pengisian Penuh", f"{results['time_to_fill']:.1f} menit")
-        if results.get('time_to_empty') is not None:
-            st.metric("Waktu Pengosongan", f"{results['time_to_empty']:.1f} menit")
-        st.metric("Persentase Terisi", f"{results['fill_percentage']:.1f}%")
-    
     with col3:
-        st.metric("Laju Aliran Masuk Rata-rata", f"{results['avg_inlet_rate']:.4f} m³/s")
-        st.metric("Laju Aliran Keluar Rata-rata", f"{results['avg_outlet_rate']:.4f} m³/s")
-
+        if results.get('time_to_fill'):
+            st.metric("Waktu Pengisian", f"{results['time_to_fill']:.1f} menit")
+        if results.get('time_to_empty'):
+            st.metric("Waktu Pengosongan", f"{results['time_to_empty']:.1f} menit")
+        if results.get('equilibrium_height'):
+            st.metric("Titik Equilibrium", f"{results['equilibrium_height']:.2f} m")
+    
     with col4:
-        st.metric("Volume Masuk Total", f"{results['total_inlet_volume']:.2f} m³")
-        st.metric("Volume Keluar Total", f"{results['total_outlet_volume']:.2f} m³")
+        st.metric("Q_in Rata-rata", f"{results['avg_inlet_rate']*1000:.1f} L/s")
+        st.metric("Q_out Rata-rata", f"{results['avg_outlet_rate']*1000:.1f} L/s")
         
         if results['tank_full']:
-            st.success("✅ Tangki Penuh")
+            st.success("✅ STATUS: Tangki Penuh")
         elif results['tank_empty']:
-            st.warning("⚠️ Tangki Kosong")
+            st.warning("⚠️ STATUS: Tangki Kosong")
         else:
-            st.info("ℹ️ Tangki dalam proses")
+            trend = results.get('trend', 'Dalam Proses')
+            st.info(f"ℹ️ STATUS: {trend}")
 
 def main():
-    """Aplikasi utama Streamlit"""
+    """Aplikasi utama"""
     st.set_page_config(
-        page_title="Simulasi Tangki Air Asrama",
+        page_title="💧 Simulasi Tangki Air Asrama",
         page_icon="💧",
-        layout="wide",
-        initial_sidebar_state="expanded"
+        layout="wide"
     )
     
-    # Header
     st.title("💧 Simulasi Sistem Tangki Air Asrama")
-    st.markdown("""
-    Aplikasi ini mensimulasikan sistem tangki air untuk kebutuhan asrama. 
-    Anda dapat menganalisis waktu pengisian, pengosongan, dan profil ketinggian air 
-    dalam berbagai skenario operasi.
-    """)
+    st.markdown("Model fisika realistis dengan Hukum Torricelli & Tekanan Hidrostatik")
     
-    # Sidebar untuk input parameter
+    # Sidebar
     config = create_sidebar()
     
     # Pilihan skenario
     st.subheader("🎮 Pilih Skenario Simulasi")
     scenario = st.radio(
         "Mode Operasi:",
-        ["Pengisian Saja", "Pengosongan Saja", "Pengisian & Pengosongan Bersamaan"],
+        ["🚰 Pengisian Saja", "🌊 Pengosongan Saja", "🔄 Pengisian & Pengosongan Bersamaan"],
         horizontal=True
     )
     
-    # Tentukan status inlet/outlet berdasarkan skenario
-    if scenario == "Pengisian Saja":
+    # Mapping skenario
+    if "Pengisian Saja" in scenario:
         inlet_active, outlet_active = True, False
         scenario_desc = "Hanya Pengisian"
-    elif scenario == "Pengosongan Saja":
+    elif "Pengosongan Saja" in scenario:
         inlet_active, outlet_active = False, True
         scenario_desc = "Hanya Pengosongan"
     else:
         inlet_active, outlet_active = True, True
         scenario_desc = "Pengisian & Pengosongan Bersamaan"
     
-    # Jalankan simulasi utama
-    with st.spinner("Menjalankan simulasi..."):
+    # Jalankan simulasi
+    with st.spinner("⏳ Menjalankan simulasi..."):
         simulator = WaterTankSimulator(config)
         results = simulator.run_simulation(inlet_active, outlet_active, skip_metrics=False)
     
     # Tampilkan hasil
-    st.success("✅ Simulasi selesai!")
     display_results(simulator, results, scenario_desc)
     
-    # Tab untuk visualisasi
+    # Tabs
     tab1, tab2, tab3, tab4, tab5 = st.tabs([
-        "📈 Profil Ketinggian", 
-        "📊 Analisis Aliran", 
-        "🕒 Waktu Pengisian/Pengosongan",
-        "🔍 Analisis Sensitivitas",
-        "📋 Data & Optimalisasi"
+        "📈 Profil Ketinggian",
+        "📊 Analisis Aliran",
+        "⏱️ Waktu Pengisian",
+        "🌊 Waktu Pengosongan",
+        "📋 Dashboard"
     ])
     
     with tab1:
-        st.subheader(f"Profil Ketinggian Air - {scenario_desc}")
+        st.subheader(f"📈 Profil Ketinggian Air")
         fig_height = PlotlyVisualization.plot_water_height(simulator)
         st.plotly_chart(fig_height, use_container_width=True)
-        
-        # Informasi tambahan
-        col1, col2 = st.columns(2)
-        with col1:
-            st.info(f"""
-            **Informasi Tangki:**
-            - Volume Total: {config.tank_volume:.2f} m³
-            - Kapasitas: {config.tank_volume * 1000:.0f} Liter
-            - Ketinggian Maksimum: {config.tank_height:.2f} m
-            - Ketinggian Saat Ini: {results['final_height']:.2f} m
-            """)
-        
-        with col2:
-            st.info(f"""
-            **Kebutuhan Air Asrama:**
-            - Jumlah Penghuni: {config.building_occupants} orang
-            - Konsumsi per Orang: {config.water_consumption_per_person} L/hari
-            - Total Kebutuhan: {config.daily_water_demand:.2f} m³/hari
-            - Kebutuhan per Jam: {config.daily_water_demand/24:.2f} m³/jam
-            """)
     
     with tab2:
-        st.subheader("Analisis Laju Aliran")
-        
-        # Plot flow rates
+        st.subheader("📊 Analisis Laju Aliran")
         fig_flow = PlotlyVisualization.plot_flow_rates(simulator)
         st.plotly_chart(fig_flow, use_container_width=True)
         
-        # Status tangki
-        fig_status = PlotlyVisualization.plot_tank_status(simulator)
-        st.plotly_chart(fig_status, use_container_width=True)
+        if inlet_active and outlet_active:
+            st.subheader("⚖️ Analisis Sistem Bersamaan")
+            simultaneous_analysis = simulator.analyze_simultaneous_scenario()
+            display_simultaneous_results(simulator, simultaneous_analysis)
+            
+            fig_sim = PlotlyVisualization.plot_simultaneous_analysis(simulator, simultaneous_analysis)
+            st.plotly_chart(fig_sim, use_container_width=True)
     
     with tab3:
-        st.subheader("Analisis Waktu Pengisian dan Pengosongan")
-        
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            st.info("**Waktu Pengisian (dari kosong ke penuh)**")
-            if st.button("Hitung Waktu Pengisian", key="btn_fill"):
-                with st.spinner("Menghitung waktu pengisian..."):
-                    fill_time = simulator.calculate_fill_time()
-                    if fill_time:
-                        st.success(f"Waktu yang dibutuhkan: **{fill_time:.1f} menit**")
-                        
-                        # Tampilkan grafik pengisian
-                        fill_config = config.copy()
-                        fill_config.initial_water_height = 0.0
-                        fill_sim = WaterTankSimulator(fill_config)
-                        fill_sim.run_simulation(inlet_active=True, outlet_active=False, skip_metrics=True)
-                        
-                        fig_fill = PlotlyVisualization.plot_water_height(fill_sim, "Profil Pengisian Tangki")
-                        st.plotly_chart(fig_fill, use_container_width=True)
-                    else:
-                        st.warning("Tidak dapat mencapai penuh dalam waktu simulasi")
-        
-        with col2:
-            st.info("**Waktu Pengosongan (dari penuh ke kosong)**")
-            if st.button("Hitung Waktu Pengosongan", key="btn_empty"):
-                with st.spinner("Menghitung waktu pengosongan..."):
-                    empty_time = simulator.calculate_empty_time()
-                    if empty_time:
-                        st.success(f"Waktu yang dibutuhkan: **{empty_time:.1f} menit**")
-                        
-                        # Tampilkan grafik pengosongan
-                        empty_config = config.copy()
-                        empty_config.initial_water_height = config.tank_height
-                        empty_sim = WaterTankSimulator(empty_config)
-                        empty_sim.run_simulation(inlet_active=False, outlet_active=True, skip_metrics=True)
-                        
-                        fig_empty = PlotlyVisualization.plot_water_height(empty_sim, "Profil Pengosongan Tangki")
-                        st.plotly_chart(fig_empty, use_container_width=True)
-                    else:
-                        st.warning("Tidak dapat kosong dalam waktu simulasi")
+        st.subheader("⏱️ Analisis Waktu Pengisian")
+        if st.button("🚰 Hitung Waktu Pengisian Detail", type="primary", use_container_width=True):
+            with st.spinner("Menghitung..."):
+                fill_results = simulator.calculate_fill_time_detailed()
+                display_fill_time_results(fill_results)
     
     with tab4:
-        st.subheader("Analisis Sensitivitas Parameter")
-        
-        # Pilih parameter untuk analisis sensitivitas
-        param_options = {
-            "Diameter Tangki": "tank_diameter",
-            "Tinggi Tangki": "tank_height",
-            "Diameter Pipa Inlet": "inlet_pipe_diameter",
-            "Diameter Pipa Outlet": "outlet_pipe_diameter",
-            "Tekanan Pompa": "pump_pressure"
-        }
-        
-        selected_param = st.selectbox(
-            "Pilih parameter untuk analisis sensitivitas:",
-            list(param_options.keys())
-        )
-        
-        param_name = param_options[selected_param]
-        
-        # Buat range nilai berdasarkan parameter
-        current_val = getattr(config, param_name)
-        
-        if param_name in ["inlet_pipe_diameter", "outlet_pipe_diameter"]:
-            # Untuk diameter pipa, buat range dalam cm
-            current_cm = current_val * 100
-            values_cm = [current_cm * 0.5, current_cm * 0.75, current_cm, 
-                        current_cm * 1.25, current_cm * 1.5]
-            values = [v/100 for v in values_cm]
-            display_values = [f"{v:.1f} cm" for v in values_cm]
-        elif param_name == "pump_pressure":
-            # Untuk tekanan pompa, buat range dalam bar
-            current_bar = current_val / 100000
-            values_bar = [current_bar * 0.5, current_bar * 0.75, current_bar,
-                         current_bar * 1.25, current_bar * 1.5]
-            values = [v * 100000 for v in values_bar]
-            display_values = [f"{v:.2f} bar" for v in values_bar]
-        else:
-            # Untuk parameter lainnya
-            values = [current_val * 0.5, current_val * 0.75, current_val,
-                     current_val * 1.25, current_val * 1.5]
-            display_values = [f"{v:.2f} m" for v in values]
-        
-        # Jalankan analisis
-        if st.button("Jalankan Analisis Sensitivitas", type="primary"):
-            with st.spinner(f"Menjalankan analisis untuk {selected_param}..."):
-                analysis = SensitivityAnalysis.analyze_parameter_sensitivity(
-                    config, param_name, values, inlet_active, outlet_active
-                )
-                
-                # Buat dataframe hasil
-                analysis_data = []
-                for i, result in enumerate(analysis['results']):
-                    analysis_data.append({
-                        'Nilai': display_values[i],
-                        'Ketinggian Akhir (m)': result['metrics']['final_height'],
-                        'Volume Akhir (m³)': result['metrics']['final_volume'],
-                        'Laju Inlet Rata-rata (L/s)': result['metrics']['avg_inlet_rate'],
-                        'Laju Outlet Rata-rata (L/s)': result['metrics']['avg_outlet_rate'],
-                        'Persentase Terisi (%)': result['metrics']['fill_percentage']
-                    })
-                
-                df_analysis = pd.DataFrame(analysis_data)
-                st.dataframe(df_analysis.style.format({
-                    'Ketinggian Akhir (m)': '{:.2f}',
-                    'Volume Akhir (m³)': '{:.2f}',
-                    'Laju Inlet Rata-rata (L/s)': '{:.2f}',
-                    'Laju Outlet Rata-rata (L/s)': '{:.2f}',
-                    'Persentase Terisi (%)': '{:.1f}'
-                }), use_container_width=True)
-                
-                # Buat grafik sensitivitas
-                fig_sens = go.Figure()
-                
-                metrics_to_plot = [
-                    ('Ketinggian Akhir (m)', 'blue'),
-                    ('Volume Akhir (m³)', 'green'),
-                    ('Laju Inlet Rata-rata (L/s)', 'red')
-                ]
-                
-                for metric, color in metrics_to_plot:
-                    fig_sens.add_trace(go.Scatter(
-                        x=list(range(len(values))),
-                        y=[d[metric] for d in analysis_data],
-                        mode='lines+markers',
-                        name=metric,
-                        line=dict(color=color, width=2)
-                    ))
-                
-                fig_sens.update_layout(
-                    title=f"Sensitivitas {selected_param}",
-                    xaxis=dict(
-                        title=selected_param,
-                        ticktext=display_values,
-                        tickvals=list(range(len(display_values)))
-                    ),
-                    yaxis_title="Nilai Metrik",
-                    hovermode="x unified",
-                    template="plotly_white",
-                    height=500
-                )
-                
-                st.plotly_chart(fig_sens, use_container_width=True)
+        st.subheader("🌊 Analisis Waktu Pengosongan")
+        if st.button("🌊 Hitung Waktu Pengosongan Detail", type="primary", use_container_width=True):
+            with st.spinner("Menghitung..."):
+                empty_results = simulator.calculate_empty_time_detailed()
+                display_empty_time_results(empty_results)
     
     with tab5:
-        st.subheader("Data Simulasi dan Optimalisasi Tangki")
-        
-        # Data simulasi
-        data = {
-            'Waktu (menit)': simulator.time_history,
-            'Ketinggian (m)': simulator.height_history,
-            'Volume (m³)': simulator.volume_history,
-            'Laju Inlet (L/s)': simulator.inlet_rate_history,
-            'Laju Outlet (L/s)': simulator.outlet_rate_history
-        }
-        
-        df = pd.DataFrame(data)
-        
-        st.dataframe(df.style.format({
-            'Waktu (menit)': '{:.1f}',
-            'Ketinggian (m)': '{:.2f}',
-            'Volume (m³)': '{:.2f}',
-            'Laju Inlet (L/s)': '{:.2f}',
-            'Laju Outlet (L/s)': '{:.2f}'
-        }), use_container_width=True, height=400)
-        
-        # Download button
-        csv = df.to_csv(index=False)
-        st.download_button(
-            label="📥 Download Data sebagai CSV",
-            data=csv,
-            file_name="data_tangki_air.csv",
-            mime="text/csv"
-        )
-        
-        # Optimalisasi ukuran tangki
-        st.subheader("🎯 Optimalisasi Ukuran Tangki")
-        
-        physics = WaterTankPhysics(config)
-        optimal = physics.calculate_optimal_tank_size()
-        
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            st.info(f"""
-            **Ukuran Tangki Saat Ini:**
-            - Diameter: {optimal['current_diameter']:.2f} m
-            - Tinggi: {optimal['current_height']:.2f} m
-            - Volume: {optimal['current_volume']:.2f} m³ ({optimal['current_volume'] * 1000:.0f} Liter)
-            """)
-        
-        with col2:
-            st.success(f"""
-            **Ukuran Tangki Optimal (Rekomendasi):**
-            - Diameter: {optimal['optimal_diameter']:.2f} m
-            - Tinggi: {optimal['optimal_height']:.2f} m
-            - Volume: {optimal['optimal_volume']:.2f} m³ ({optimal['optimal_volume'] * 1000:.0f} Liter)
-            """)
-        
-        # Evaluasi kecukupan
-        if config.tank_volume >= optimal['min_volume']:
-            st.success(f"✅ Kapasitas tangki saat ini ({config.tank_volume:.2f} m³) mencukupi untuk kebutuhan ({optimal['min_volume']:.2f} m³)")
-        else:
-            st.warning(f"⚠️ Kapasitas tangki saat ini ({config.tank_volume:.2f} m³) kurang dari kebutuhan minimal ({optimal['min_volume']:.2f} m³)")
-        
-        # Rekomendasi jadwal pengisian
-        st.subheader("📅 Rekomendasi Jadwal Pengisian")
-        
-        # Hitung waktu operasi pompa yang diperlukan
-        required_daily_volume = config.daily_water_demand
-        # Gunakan ketinggian rata-rata untuk estimasi kapasitas pompa
-        avg_inlet_rate = physics.calculate_inlet_flow_rate(config.tank_height/2) * 3600  # m³/jam
-        
-        if avg_inlet_rate > 0:
-            pump_hours_needed = required_daily_volume / avg_inlet_rate
-            
-            st.info(f"""
-            **Analisis Kebutuhan Pompa:**
-            - Kebutuhan Air Harian: {required_daily_volume:.2f} m³
-            - Kapasitas Pompa Rata-rata: {avg_inlet_rate:.2f} m³/jam
-            - Waktu Operasi Pompa yang Diperlukan: {pump_hours_needed:.1f} jam/hari
-            
-            **Rekomendasi Jadwal:**
-            - Sesi 1: {pump_hours_needed/2:.1f} jam (pagi)
-            - Sesi 2: {pump_hours_needed/2:.1f} jam (sore)
-            """)
-    
-    # Footer
-    st.markdown("---")
-    st.markdown("""
-    **Catatan:** Simulasi ini menggunakan model fisika sederhana. Dalam implementasi nyata,
-    perlu mempertimbangkan faktor-faktor seperti fluktuasi tekanan, kebocoran, dan 
-    pola konsumsi air yang bervariasi sepanjang hari.
-    """)
+        st.subheader("📋 Dashboard Status")
+        fig_status = PlotlyVisualization.plot_tank_status(simulator)
+        st.plotly_chart(fig_status, use_container_width=True)
 
 if __name__ == "__main__":
     main()
