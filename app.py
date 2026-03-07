@@ -52,7 +52,7 @@ class WaterTankConfig:
     daily_water_demand: float = field(init=False, default=None)  # m³/hari
     
     # Parameter simulasi
-    simulation_time: float = 3600.0          # detik (1 jam)
+    simulation_time: float = 21600.0          # detik (6 jam, lebih realistis)
     time_step: float = 1.0                   # detik
     
     def __post_init__(self):
@@ -313,8 +313,8 @@ class WaterTankSimulator:
         
         for h in self.height_history:
             Q_in, Q_out = self.physics.calculate_simultaneous_flow(h, inlet_active, outlet_active)
-            self.inlet_rate_history.append(Q_in * 1000)  # Convert to L/s
-            self.outlet_rate_history.append(Q_out * 1000)  # Convert to L/s
+            self.inlet_rate_history.append(Q_in)   # m³/s
+            self.outlet_rate_history.append(Q_out) # m³/s
         
         # Calculate metrics (skip jika diminta untuk menghindari rekursi)
         if not skip_metrics:
@@ -337,8 +337,8 @@ class WaterTankSimulator:
         total_outlet = 0
         for i in range(1, len(self.time_history)):
             dt_actual = (self.time_history[i] - self.time_history[i-1]) * 60  # detik
-            total_inlet += (self.inlet_rate_history[i-1] + self.inlet_rate_history[i]) / 2 * dt_actual / 1000
-            total_outlet += (self.outlet_rate_history[i-1] + self.outlet_rate_history[i]) / 2 * dt_actual / 1000
+            total_inlet += (self.inlet_rate_history[i-1] + self.inlet_rate_history[i]) / 2 * dt_actual
+            total_outlet += (self.outlet_rate_history[i-1] + self.outlet_rate_history[i]) / 2 * dt_actual
         
         metrics = {
             # Ketinggian
@@ -509,7 +509,7 @@ class PlotlyVisualization:
             mode='lines',
             name='Laju Aliran Masuk',
             line=dict(color='green', width=2),
-            hovertemplate='Waktu: %{x:.1f} menit<br>Q_in: %{y:.2f} L/s<extra></extra>'
+            hovertemplate='Waktu: %{x:.1f} menit<br>Q_in: %{y:.4f} m³/s'
         ))
         
         # Outlet flow rate
@@ -519,14 +519,14 @@ class PlotlyVisualization:
             mode='lines',
             name='Laju Aliran Keluar',
             line=dict(color='red', width=2),
-            hovertemplate='Waktu: %{x:.1f} menit<br>Q_out: %{y:.2f} L/s<extra></extra>'
+            hovertemplate='Waktu: %{x:.1f} menit<br>Q_in: %{y:.4f} m³/s'
         ))
         
         # Update layout
         fig.update_layout(
             title="Profil Laju Aliran",
             xaxis_title="Waktu (menit)",
-            yaxis_title="Laju Aliran (L/s)",
+            yaxis_title="Laju Aliran (m³/s)",
             hovermode="x unified",
             showlegend=True,
             height=400,
@@ -812,7 +812,7 @@ def create_sidebar():
     consumption = st.sidebar.slider("Konsumsi per Orang (L/hari)", 50, 300, 150, 10)
     
     st.sidebar.subheader("Parameter Simulasi")
-    sim_time = st.sidebar.slider("Waktu Simulasi (menit)", 10, 180, 60, 5) * 60
+    sim_time = st.sidebar.slider("Waktu Simulasi (jam)", 1, 12, 6, 1) * 3600
     
     # Advanced parameters
     with st.sidebar.expander("Parameter Lanjutan"):
@@ -855,9 +855,9 @@ def display_results(simulator, results, scenario_name=""):
         st.metric("Persentase Terisi", f"{results['fill_percentage']:.1f}%")
     
     with col3:
-        st.metric("Laju Aliran Masuk Rata-rata", f"{results['avg_inlet_rate']:.2f} L/s")
-        st.metric("Laju Aliran Keluar Rata-rata", f"{results['avg_outlet_rate']:.2f} L/s")
-    
+        st.metric("Laju Aliran Masuk Rata-rata", f"{results['avg_inlet_rate']:.4f} m³/s")
+        st.metric("Laju Aliran Keluar Rata-rata", f"{results['avg_outlet_rate']:.4f} m³/s")
+
     with col4:
         st.metric("Volume Masuk Total", f"{results['total_inlet_volume']:.2f} m³")
         st.metric("Volume Keluar Total", f"{results['total_outlet_volume']:.2f} m³")
